@@ -96,3 +96,26 @@ static func transfer_all(source: Array,target: Array,bounds: Vector2i) -> bool:
 	target.append_array(staged)
 	source.clear()
 	return true
+
+# Validate the final footprint before touching either container.
+static func place(source: Array, target: Array, id: String, point: Vector2i, bounds: Vector2i, rotate: bool) -> bool:
+	if is_same(source,target):
+		return move(source,id,point,bounds,rotate)
+	for other in target:
+		if str(other.id)==id:
+			return false
+	for i in range(source.size()):
+		if str(source[i].id)!=id:
+			continue
+		var candidate: Dictionary = source[i].duplicate(true)
+		if rotate:
+			candidate.w = source[i].h
+			candidate.h = source[i].w
+		if not fits(target,candidate,point,bounds):
+			return false
+		candidate.x = point.x
+		candidate.y = point.y
+		target.append(candidate)
+		source.remove_at(i)
+		return true
+	return false

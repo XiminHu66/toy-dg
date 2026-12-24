@@ -23,6 +23,9 @@ const RESOURCE_HELP := {
  "疗伤药":"疗伤药 / 探索补给\n每次出征补充2瓶。战斗中花1战意使用，恢复最多30生命。",
  "背包":"随身背包 / 6×5格\n拖拽整理，选择装备后按R旋转。青色圆点是本局战利品。\n营地可以转入10×8仓库；成功撤离才能保住本局新物品。"
 }
+const Effects = preload("res://scripts/effects.gd")
+var effects: Effects
+var displayed_phase := ""
 var game := Session.new()
 var font: Font
 var body: HBoxContainer
@@ -57,6 +60,8 @@ func _ready() -> void:
 	if OS.has_feature("launcher") or "--launcher-smoke" in OS.get_cmdline_user_args():
 		get_tree().call_deferred("change_scene_to_file","res://launcher/launcher.tscn")
 		return
+	effects = Effects.new()
+	add_child(effects)
 	if FileAccess.file_exists("res://data/build.json"):
 		var info: Variant = JSON.parse_string(FileAccess.get_file_as_string("res://data/build.json"))
 		if info is Dictionary:
@@ -105,6 +110,13 @@ func _ready() -> void:
 	label(title_column,"RELIC / RUNNER     ·     牌与遗物",12,"76b7b2")
 	header_stats = label(header,"",16,"e8cc99")
 	header_stats.tooltip_text = RESOURCE_HELP["金币"]+"\n\n"+RESOURCE_HELP["本局"]
+	var volume := Button.new()
+	volume.text = "SFX %d%%" % effects.level
+	volume.tooltip_text = "声效  0 / 35 / 70 / 100%"
+	volume.pressed.connect(func():
+		effects.cycle()
+		volume.text = "SFX %d%%" % effects.level)
+	header.add_child(volume)
 	button(header,"? 手册",show_help).tooltip_text = "展开资源、战斗、探索和营地规则"
 	body = HBoxContainer.new()
 	body.add_theme_constant_override("separation",18)
@@ -246,6 +258,42 @@ func _ready() -> void:
 			if tab in ["工坊","抽奖"]:
 				expand_rule_panels(body)
 				await settle_layout(tab+"-expanded")
+		if effects.clips.size()!=Effects.CUES.size():
+			push_error("Missing audio assets")
+		for cue in Effects.CUES:
+			effects.level = 70
+			for voice in effects.voices:
+				voice.stop()
+			effects.recent.clear()
+			effects.play(cue)
+			if not effects.voices[0].playing:
+				push_error("Failed to start "+cue)
+		effects.level = 0
+		effects.voices[0].stop()
+		effects.play("click")
+		if effects.voices[0].playing:
+			push_error("Muted effect played")
+		camp_tab = "仓库"
+		game.stash.clear()
+		game.bag.clear()
+		var gear: Dictionary = game.make_item(0,2)
+		Inventory.add(game.stash,gear,Session.STASH)
+		refresh()
+		await settle_layout("warehouse")
+		var drag_data := {"kind":"gear","origin":"stash","id":gear.id,"item":gear.duplicate(),"rotated":false,"anchor":Vector2i(1,2)}
+		var dest: Vector2 = Vector2(5.5,4.5)*bag_view.cell
+		bag_view._drop_data(dest,drag_data)
+		if not game.stash.is_empty() or game.bag.size()!=1 or game.bag[0].x!=4 or game.bag[0].y!=2:
+			push_error("Anchored drag placement failed")
+		bag_view.shortcut.emit(gear.id,false)
+		if not game.bag.is_empty() or selected_container!="stash" or selected_item().is_empty():
+			push_error("Quick transfer lost selection")
+		for dims in [Vector2i(960,600),Vector2i(1280,720),Vector2i(1440,900)]:
+			get_window().size = dims
+			await settle_layout("warehouse-resize")
+			for grid in [bag_view,stash_view]:
+				if not get_viewport_rect().encloses(grid.get_global_rect()):
+					push_error("Inventory grid outside viewport")
 		game.gold = 500
 		game.stash.clear()
 		camp_tab = "抽奖"
@@ -327,6 +375,7 @@ func button(parent: Node,text_value: String,action: Callable,disabled: bool = fa
 	result.text = text_value
 	result.custom_minimum_size.y = 38
 	result.disabled = disabled
+	result.pressed.connect(effects.play.bind("click"))
 	result.pressed.connect(action)
 	parent.add_child(result)
 	for resource in RESOURCE_HELP:
@@ -357,6 +406,7 @@ func clear(parent: Node) -> void:
 		child.queue_free()
 
 func refresh() -> void:
+	displayed_phase = game.phase
 	atlas = null
 	scene_background.visible = game.phase!="combat"
 	hand_views.clear()
@@ -387,7 +437,15 @@ func refresh() -> void:
 		body.add_child(right_wrap)
 		var right := panel(right_wrap)
 		right.get_parent().size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		build_right(right)
+		if game.phase=="camp" and camp_tab=="仓库":
+			label(right,"装备详情  /  INSPECT",18,"e9d2aa")
+			inspection(right)
+			label(right,"已装备",16,"83e0cf")
+			for equipped in game.equipment.values():
+				label(right,"%s  +%d" % [equipped.name,equipped.level],16,str(game.catalog.rarities[int(equipped.rarity)].color))
+				paragraph(right,item_description(equipped))
+		else:
+			build_right(right)
 	if game.phase!="combat":
 		body.modulate.a = 0.25
 		body.create_tween().tween_property(body,"modulate:a",1.0,0.22)
@@ -399,7 +457,18 @@ func refresh() -> void:
 	if not toast.is_empty():
 		footer.append_text("[color=#f2c981]"+toast+"[/color]\n")
 
-func finish_action(success: bool) -> void:
+func finish_action(success: bool,cue: String = "") -> void:
+	if not success:
+		effects.play("error")
+	else:
+		effects.play(cue)
+		if displayed_phase!=game.phase:
+			match game.phase:
+				"camp": effects.play("loss" if displayed_phase=="combat" else "victory")
+				"combat": effects.play("shuffle")
+				"event": effects.play("paper")
+				"loot": effects.play("chest")
+				"exit": effects.play("victory")
 	toast = "" if success else game.last_error
 	if success:
 		save_ok = game.save_game()
@@ -410,7 +479,7 @@ func finish_action(success: bool) -> void:
 		board.animate()
 	if not success:
 		notify_result(game.last_error,false)
-	elif game.phase=="camp" or game.phase=="explore":
+	elif cue not in ["rotate","place","bag"] and (game.phase=="camp" or game.phase=="explore"):
 		if not game.log_lines.is_empty():
 			notify_result(str(game.log_lines[-1]),true)
 
@@ -419,7 +488,7 @@ func camp(column: VBoxContainer) -> void:
 	tabs.add_theme_constant_override("separation",10)
 	column.add_child(tabs)
 	for tab in ["出征","仓库","商店","工坊","抽奖","牌组"]:
-		button(tabs,("● " if camp_tab==tab else "")+tab,func(): camp_tab=tab; refresh())
+		button(tabs,("● " if camp_tab==tab else "")+tab,func(): camp_tab=tab; effects.play("bag" if tab=="仓库" else "paper"); refresh())
 	if camp_tab == "商店":
 		shop_room(column)
 		return
@@ -430,17 +499,27 @@ func camp(column: VBoxContainer) -> void:
 		draw_room(column)
 		return
 	if camp_tab == "仓库":
-		label(column,"遗物档案 / 仓库",25,"e9d2aa")
-		paragraph(column,"选择查看词条与估值；拖拽整理，R 旋转。右侧操作可穿戴、出售或转移。")
 		var tools_row := HBoxContainer.new()
+		tools_row.add_theme_constant_override("separation",12)
 		column.add_child(tools_row)
-		button(tools_row,"全部入库",func(): finish_action(game.deposit_all()))
-		button(tools_row,"整理仓库",func(): finish_action(game.tidy_stash()))
+		var heading := label(tools_row,"行囊管理  /  LOADOUT",22,"e9d2aa")
+		heading.size_flags_horizontal = SIZE_EXPAND_FILL
+		button(tools_row,"全部入库",deposit)
+		button(tools_row,"整理仓库",func(): finish_action(game.tidy_stash(),"bag"))
+		button(tools_row,"整理背包",tidy_bag)
 		button(tools_row,"前往交易",func(): camp_tab="商店"; refresh())
-		var scroll := ScrollContainer.new()
-		scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
-		column.add_child(scroll)
-		stash_view = make_inventory(scroll,game.stash,Session.STASH,49,"stash")
+		var grids := HBoxContainer.new()
+		grids.add_theme_constant_override("separation",22)
+		column.add_child(grids)
+		var vault := panel(grids)
+		var pack := panel(grids)
+		capacity(vault,"仓库",game.stash,Session.STASH)
+		stash_view = make_inventory(vault,game.stash,Session.STASH,55,"stash")
+		capacity(pack,"随身背包",game.bag,Session.BAG)
+		bag_view = make_inventory(pack,game.bag,Session.BAG,55,"bag")
+		label(pack,"操作  /  CONTROLS",14,"83e0cf")
+		label(pack,"Ctrl + 单击   快速转移\n点击 2 次      装备\nR                 旋转   ·   Esc 取消拖拽",15)
+		label(column,"拖拽可跨区放置    /    青色点  本局战利品    /    金色锁  不可出售",15,"94aaba")
 		return
 	if camp_tab == "牌组":
 		label(column,"出征牌组 · %d 张" % game.starting_deck().size(),25,"e9d2aa")
@@ -470,7 +549,7 @@ func camp(column: VBoxContainer) -> void:
 	space.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	words.add_child(space)
 	label(words,"封印矿井 · 35个未知房间",16,"e3c98f")
-	var go := button(words,"启程探索  →",func(): selected_card=-1; target_id=""; map_seen.clear(); map_origin=-1; finish_action(game.start_run()))
+	var go := button(words,"启程探索  →",func(): selected_card=-1; target_id=""; map_seen.clear(); map_origin=-1; finish_action(game.start_run(),"door"))
 	go.custom_minimum_size.y = 52
 	go.add_theme_stylebox_override("normal",box("386e66",7))
 	var services := HBoxContainer.new()
@@ -608,7 +687,7 @@ func combat(parent: Control) -> void:
 	button(actions,"本回合 %d" % game.played_pile.size(),func(): show_pile("已打出 · 回合结束入弃牌堆",game.played_pile))
 	var status_label := label(actions,"蓄势 +%d%%" % int(game.momentum*100) if game.momentum>0 else "留力 +%d格挡" % game.reserve_block(),14,"9caec0")
 	status_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	button(actions,"疗伤药 ×%d" % game.potions,func(): selected_card=-1; finish_action(game.heal()),game.energy<1 or game.potions<1 or game.player.hp>=game.player.max_hp)
+	button(actions,"疗伤药 ×%d" % game.potions,func(): selected_card=-1; finish_action(game.heal(),"heal"),game.energy<1 or game.potions<1 or game.player.hp>=game.player.max_hp)
 	var end := button(actions,"结束回合 [空格]",end_combat_turn)
 	end.add_theme_stylebox_override("normal",box("70554a",8))
 
@@ -688,6 +767,7 @@ func submit_card(index: int,id: String = "") -> void:
 	lock_combat(true)
 	selected_card = -1
 	hand_views[index].hide()
+	effects.play("card")
 	var ghost := make_card(self,card_id,func(): pass)
 	ghost.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	ghost.z_index = 90
@@ -700,6 +780,8 @@ func submit_card(index: int,id: String = "") -> void:
 	tween.tween_property(ghost,"modulate:a",0.15,0.25)
 	await tween.finished
 	ghost.queue_free()
+	var played: Dictionary = Cards.DATA[card_id]
+	effects.play("slash" if played.has("attack") else ("shield" if played.has("block") else "spell"))
 	finish_action(true)
 	impact_flash(destination,Color(Cards.DATA[card_id].color))
 	lock_combat(false)
@@ -727,8 +809,9 @@ func end_combat_turn() -> void:
 	for view in hand_views:
 		view.discard_out(Vector2(hand_dock.size.x-70,120))
 	await get_tree().create_timer(0.23).timeout
+	var hp_before: int = game.player.hp
 	var success := game.end_turn()
-	finish_action(success)
+	finish_action(success,"hit" if game.player.hp<hp_before else "shuffle")
 	if success and game.phase=="combat":
 		var banner := label(self,"第 %d 回合" % game.round_no,32,"e9d2aa")
 		banner.z_index = 90
@@ -783,6 +866,8 @@ func close_market() -> void:
 		market_window = null
 
 func market_action(success: bool) -> void:
+	if success:
+		effects.play("card")
 	close_market()
 	selected_card = -1
 	finish_action(success)
@@ -798,6 +883,7 @@ func show_log() -> void:
 	dialog.popup_centered(Vector2i(820,530))
 
 func show_bag() -> void:
+	effects.play("bag")
 	var dialog := AcceptDialog.new()
 	dialog.title = "随身行囊 · 战斗中只读"
 	add_child(dialog)
@@ -819,7 +905,7 @@ func loot(column: VBoxContainer) -> void:
 		rewards.add_theme_constant_override("separation",12)
 		column.add_child(rewards)
 		for id in game.card_rewards:
-			make_card(rewards,id,func(): finish_action(game.choose_reward(id)))
+			make_card(rewards,id,func(): finish_action(game.choose_reward(id),"card"))
 	var gear_row := HBoxContainer.new()
 	gear_row.add_theme_constant_override("separation",12)
 	column.add_child(gear_row)
@@ -829,7 +915,7 @@ func loot(column: VBoxContainer) -> void:
 		label(card,"%s · %s" % [game.catalog.rarities[int(item.rarity)].name,item.name],18,color)
 		paragraph(card,item_description(item).replace("\n","  "),"c2cbd6")
 		var id: String = item.id
-		button(card,"收入背包  ·  %d × %d" % [item.w,item.h],func(): finish_action(game.take_loot(id)))
+		button(card,"收入背包  ·  %d × %d" % [item.w,item.h],func(): finish_action(game.take_loot(id),"pickup"))
 	if game.pending_loot.is_empty():
 		paragraph(column,"这里已经没有待拾取的装备。")
 	var stretch := Control.new()
@@ -845,8 +931,8 @@ func event_room(column: VBoxContainer) -> void:
 	label(column,"墙后，传来另一种心跳。",28,"e9d5b1")
 	paragraph(column,"裂开的符文墙中嵌着一只旧时代的匣子。你可以观察封印的规律，或以意志压制其中的回声。骰子只在作出选择后投掷。")
 	paragraph(column,"成功：获得一件稀有装备与25金币。失败：失去10生命（最低保留1点），事件仍然推进。每个祭坛只能检定一次。")
-	button(column,"观察封印 · 感知 %d%%" % game.player.perception,func(): finish_action(game.resolve_event("perception")))
-	button(column,"压制回声 · 意志 %d%%" % game.player.will,func(): finish_action(game.resolve_event("will")))
+	button(column,"观察封印 · 感知 %d%%" % game.player.perception,func(): finish_action(game.resolve_event("perception"),"dice"))
+	button(column,"压制回声 · 意志 %d%%" % game.player.will,func(): finish_action(game.resolve_event("will"),"dice"))
 	button(column,"放弃匣子，继续探索",func(): finish_action(game.resolve_event("leave")))
 	button(column,"撤离",func(): finish_action(game.extract()),not game.can_extract())
 
@@ -855,6 +941,33 @@ func exit_room(column: VBoxContainer) -> void:
 	label(column,"封印沉寂，行囊渐重。",28,"e9d5b1")
 	paragraph(column,"本次探索完成。带着战利品回到营地，整理、出售或强化装备，为下一次深入做好准备。")
 	button(column,"返回营地  ·  结算%d金币" % game.run_gold,func(): finish_action(game.extract()))
+
+func capacity(parent: Node,title: String,items: Array,bounds: Vector2i) -> void:
+	var used := 0
+	var value := 0
+	for gear in items:
+		used += int(gear.w)*int(gear.h)
+		value += int(gear.value)
+	var total := bounds.x*bounds.y
+	label(parent,"%s   %d / %d 格    ·    %d 金币" % [title,used,total,value],17,"e9d2aa" if used==total else "83e0cf")
+	var bar := ProgressBar.new()
+	bar.show_percentage = false
+	bar.max_value = total
+	bar.value = used
+	bar.custom_minimum_size.y = 6
+	parent.add_child(bar)
+
+func deposit() -> void:
+	var ok := game.deposit_all()
+	if ok:
+		selected_container = "stash"
+	finish_action(ok,"bag")
+
+func tidy_bag() -> void:
+	var ok := Inventory.sort_items(game.bag,Session.BAG)
+	if not ok:
+		game.fail("空间不足，原位置保留。")
+	finish_action(ok,"bag")
 
 func build_right(column: VBoxContainer) -> void:
 	label(column,"凛 / RELIC RUNNER",18,"e6edf7")
@@ -876,6 +989,9 @@ func build_right(column: VBoxContainer) -> void:
 		used += int(item.w)*int(item.h)
 	label(column,"随身背包  /  %d · 30格" % used,16,"c5d4df").tooltip_text = RESOURCE_HELP["背包"]
 	bag_view = make_inventory(column,game.bag,Session.BAG,43,"bag")
+	inspection(column)
+
+func inspection(column: VBoxContainer) -> void:
 	item_details = RichTextLabel.new()
 	item_details.custom_minimum_size.y = 115
 	item_details.fit_content = true
@@ -899,11 +1015,52 @@ func make_inventory(parent: Node,items: Array,bounds: Vector2i,cell: float,sourc
 	view.editable = game.phase != "combat"
 	view.selected_id = selection if selected_container == source else ""
 	view.selected.connect(func(id): selection=id; selected_container=source; refresh_selection())
-	view.moved.connect(func(id,point): finish_action(Inventory.move(items,id,point,bounds)))
+	view.section = source
+	view.in_camp = game.phase=="camp"
+	view.sound.connect(effects.play)
+	view.shortcut.connect(func(id,equip):
+		if equip:
+			finish_action(game.equip_item(id,items),"place")
+		else:
+			quick_transfer())
+	view.placed.connect(func(data,point):
+		var origin: Array = game.bag if data.origin=="bag" else game.stash
+		var ok := Inventory.place(origin,items,data.id,point,bounds,data.rotated)
+		if ok:
+			selected_container = source
+			selection = data.id
+		else:
+			game.fail("无法放置，原位置保留。")
+		finish_action(ok,"place"))
 	parent.add_child(view)
 	return view
 
+func quick_transfer() -> void:
+	if game.phase!="camp":
+		return
+	var from_bag := selected_container=="bag"
+	var origin: Array = game.bag if from_bag else game.stash
+	var target: Array = game.stash if from_bag else game.bag
+	var ok := Inventory.transfer(origin,target,selection,Session.STASH if from_bag else Session.BAG)
+	if ok:
+		selected_container = "stash" if from_bag else "bag"
+	else:
+		game.fail("空间不足，原位置保留。")
+	finish_action(ok,"place")
+
+func rotate_selection() -> void:
+	var item := selected_item()
+	if item.is_empty() or game.phase=="combat":
+		return
+	var bag := selected_container=="bag"
+	var ok := Inventory.move(game.bag if bag else game.stash,selection,Vector2i(int(item.x),int(item.y)),Session.BAG if bag else Session.STASH,true)
+	if not ok:
+		game.fail("旋转空间不足，原位置保留。")
+	finish_action(ok,"rotate")
+
 func selected_item() -> Dictionary:
+	if game.phase!="camp" and selected_container=="stash":
+		return {}
 	var items: Array = game.bag if selected_container == "bag" else game.stash
 	for item in items:
 		if item.id == selection:
@@ -939,14 +1096,14 @@ func refresh_selection() -> void:
 	if item.is_empty():
 		item_details.append_text("[color=#7892a7]选择背包或仓库中的装备查看词条。\n营地可换装、转移和出售。[/color]")
 		return
-	item_details.append_text("[color=#%s]%s[/color]\n%s" % [game.catalog.rarities[int(item.rarity)].color,item.name,item_description(item)])
+	var rarity: Dictionary = game.catalog.rarities[int(item.rarity)]
+	item_details.append_text("[color=#%s]%s +%d  ·  %s  ·  %d×%d[/color]\n%s" % [rarity.color,item.name,item.level,rarity.name,item.w,item.h,item_description(item)])
 	var items: Array = game.bag if selected_container=="bag" else game.stash
-	var bounds: Vector2i = Session.BAG if selected_container=="bag" else Session.STASH
-	button(item_buttons,"旋转",func(): finish_action(Inventory.move(items,selection,Vector2i(int(item.x),int(item.y)),bounds,true)),game.phase=="combat")
-	button(item_buttons,"装备",func(): finish_action(game.equip_item(selection,items)),game.phase!="camp")
+	button(item_buttons,"旋转",rotate_selection,game.phase=="combat")
+	button(item_buttons,"装备",func(): finish_action(game.equip_item(selection,items),"place"),game.phase!="camp")
 	button(item_buttons,"出售",func(): confirm_sell(item,items),game.phase!="camp" or item.get("locked",false))
-	button(item_buttons,"锁定" if not item.get("locked",false) else "解锁",func(): finish_action(game.toggle_lock(item.id)),game.phase!="camp")
-	button(item_buttons,"转移",func(): finish_action(Inventory.transfer(items,game.stash if selected_container=="bag" else game.bag,selection,Session.STASH if selected_container=="bag" else Session.BAG)),game.phase!="camp")
+	button(item_buttons,"锁定" if not item.get("locked",false) else "解锁",func(): finish_action(game.toggle_lock(item.id),"rotate"),game.phase!="camp")
+	button(item_buttons,"转移",quick_transfer,game.phase!="camp")
 
 func confirm_sell(item: Dictionary,items: Array) -> void:
 	var dialog := ConfirmationDialog.new()
@@ -955,7 +1112,7 @@ func confirm_sell(item: Dictionary,items: Array) -> void:
 	dialog.ok_button_text = "确认出售"
 	dialog.cancel_button_text = "保留"
 	add_child(dialog)
-	dialog.confirmed.connect(func(): finish_action(game.sell_item(item.id,items)); dialog.queue_free())
+	dialog.confirmed.connect(func(): finish_action(game.sell_item(item.id,items),"coins"); dialog.queue_free())
 	dialog.canceled.connect(dialog.queue_free)
 	dialog.popup_centered(Vector2i(420,180))
 
@@ -964,10 +1121,19 @@ func _unhandled_key_input(event: InputEvent) -> void:
 		return
 	if event is InputEventKey and event.pressed and not event.echo:
 		if event.keycode == KEY_R and game.phase != "combat":
-			var item := selected_item()
-			if not item.is_empty():
-				var items: Array = game.bag if selected_container=="bag" else game.stash
-				finish_action(Inventory.move(items,selection,Vector2i(int(item.x),int(item.y)),Session.BAG if selected_container=="bag" else Session.STASH,true))
+			var data = get_viewport().gui_get_drag_data()
+			if data is Dictionary and data.get("kind")=="gear":
+				var width: int = data.item.w
+				data.item.w = data.item.h
+				data.item.h = width
+				data.anchor = Vector2i(data.anchor.y,data.anchor.x)
+				data.rotated = not data.rotated
+				effects.play("rotate")
+				for grid in [bag_view,stash_view]:
+					if is_instance_valid(grid) and grid.get_global_rect().has_point(get_global_mouse_position()):
+						grid._can_drop_data(grid.get_local_mouse_position(),data)
+			else:
+				rotate_selection()
 		if game.phase == "combat":
 			if event.keycode == KEY_SPACE:
 				selected_card = -1
@@ -1009,7 +1175,7 @@ func shop_room(column: VBoxContainer) -> void:
 		label(product,"B A S E  /  %02d" % (i+1),12,"78b8ae")
 		label(product,str(item.name),23,"e8d6b7")
 		label(product,"占用 %d×%d格 · 回收 %d金币" % [item.w,item.h,item.value],14,"9baebc")
-		button(product,"购买入库 · %d金币" % game.shop_price(i),func(): finish_action(game.shop_buy(index)),game.gold<game.shop_price(i))
+		button(product,"购买入库 · %d金币" % game.shop_price(i),func(): finish_action(game.shop_buy(index),"coins"),game.gold<game.shop_price(i))
 	label(content,"出售战利品 / 按每格价值比较",18,"e9d2aa")
 	var owned: Array = game.bag+game.stash
 	owned.sort_custom(func(a,b): return float(a.value)/(a.w*a.h)>float(b.value)/(b.w*b.h))
@@ -1044,7 +1210,7 @@ func craft_room(column: VBoxContainer) -> void:
 	label(details,item.name+" +%d" % item.level,24,str(game.catalog.rarities[int(item.rarity)].color))
 	paragraph(details,item_description(item),"ccd7e1")
 	label(column,"强化 · 每级基础攻击／防御／生命 +2",18,"81cdbb")
-	button(column,"强化至 +%d · %d金币" % [int(item.level)+1,game.upgrade_cost(item)],func(): finish_action(game.upgrade_item(craft_id)),game.gold<game.upgrade_cost(item) or item.level>=5)
+	button(column,"强化至 +%d · %d金币" % [int(item.level)+1,game.upgrade_cost(item)],func(): finish_action(game.upgrade_item(craft_id),"forge"),game.gold<game.upgrade_cost(item) or item.level>=5)
 	label(column,"附魔槽 · "+(str(item.enchantment.label)+" +%d" % item.enchantment.value if item.has("enchantment") else "尚未激活"),18,"c4a5ef")
 	paragraph(column,"随机生成一个经典RPG词条，可能获得影步技能。重铸时排除当前附魔种类；费用每次增加40金币。附魔不提高商人回收价。")
 	button(column,"%s · %d金币" % ["重铸附魔" if item.has("enchantment") else "附魔",game.enchant_cost(item)],func(): confirm_enchant(item),game.gold<game.enchant_cost(item))
@@ -1057,7 +1223,7 @@ func confirm_enchant(item: Dictionary) -> void:
 	dialog.ok_button_text = "确认附魔"
 	dialog.cancel_button_text = "取消"
 	add_child(dialog)
-	dialog.confirmed.connect(func(): finish_action(game.enchant_item(item.id)); dialog.queue_free())
+	dialog.confirmed.connect(func(): finish_action(game.enchant_item(item.id),"enchant"); dialog.queue_free())
 	dialog.canceled.connect(dialog.queue_free)
 	dialog.popup_centered(Vector2i(500,200))
 
@@ -1112,10 +1278,10 @@ func explore_room(column: VBoxContainer) -> void:
 	context.custom_minimum_size.y = 42
 	atlas.inspected.connect(func(value): context.text=value)
 	atlas.activated.connect(map_click)
-	atlas.flagged.connect(func(index): remember_map(); finish_action(game.flag_tile(index)))
+	atlas.flagged.connect(func(index): remember_map(); finish_action(game.flag_tile(index),"paper"))
 	var route := HBoxContainer.new()
 	column.add_child(route)
-	button(route,"返回入口",func(): remember_map(); finish_action(game.reveal_tile(0))).tooltip_text = "沿已清理的通道安全返回入口，不会重触发事件。"
+	button(route,"返回入口",func(): remember_map(); finish_action(game.reveal_tile(0),"step")).tooltip_text = "沿已清理的通道安全返回入口，不会重触发事件。"
 	button(route,"撤离 · 结算%d金币" % game.run_gold,func(): finish_action(game.extract()),not game.can_extract()).tooltip_text = "在入口或击败核心后撤离，将本局收益存入永久资产。"
 	label(route,"目标：深入右下方核心",14,"c6b892")
 
@@ -1129,9 +1295,9 @@ func remember_map() -> void:
 func map_click(index: int) -> void:
 	remember_map()
 	match map_mode:
-		"标记": finish_action(game.flag_tile(index))
-		"侦察": finish_action(game.scout_tile(index))
-		_: finish_action(game.reveal_tile(index))
+		"标记": finish_action(game.flag_tile(index),"paper")
+		"侦察": finish_action(game.scout_tile(index),"spell")
+		_: finish_action(game.reveal_tile(index),"step")
 
 func show_help() -> void:
 	if is_instance_valid(help_window):
@@ -1185,6 +1351,7 @@ func notify_result(message: String,success: bool) -> void:
 func draw_relic() -> void:
 	if combat_busy:
 		return
+	effects.play("dice")
 	if not game.draw_equipment():
 		finish_action(false)
 		return
@@ -1201,6 +1368,7 @@ func draw_relic() -> void:
 	display.position = size/2-Vector2(220,90)
 	display.custom_minimum_size.x = 440
 	veil.add_child(display)
+	effects.play("loot")
 	var latest: Dictionary = game.draw_history[0]
 	var color: String = game.catalog.rarities[int(latest.rarity)].color
 	label(display,"遗物正在苏醒",18,"9cb6c5").horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
